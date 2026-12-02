@@ -1,0 +1,12 @@
+# Binaries & build outputs
+bin/
+/dist/
+web/dist/
+server/internal/assets/dist/*
+!server/internal/assets/dist/.gitkeep
+
+# Dependencies & caches
+node_modules/
+web/node_modules/
+.DS_Store
+*.log
