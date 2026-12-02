@@ -158,6 +158,12 @@ button {
   border-color: rgba(232, 207, 166, 0.36);
 }
 
+.link-btn {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}
+
 .btn-err {
   color: #fca5a5;
 }

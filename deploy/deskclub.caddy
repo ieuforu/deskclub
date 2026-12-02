@@ -1,0 +1,17 @@
+deskclub.selena.ink {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=15552000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+	}
+
+	@bare_root {
+		path /
+		query ""
+	}
+	redir @bare_root /?room=demo 302
+
+	reverse_proxy 127.0.0.1:18090
+}

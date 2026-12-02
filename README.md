@@ -4,6 +4,8 @@ A cozy lo-fi pixel studio where your **Claude Code** and **Codex** agents—and 
 
 Single Go binary with an embedded React shell and an independent `requestAnimationFrame` Canvas 2D pixel renderer.
 
+**Live demo:** [https://deskclub.selena.ink](https://deskclub.selena.ink)
+
 ![deskclub studio demo](docs/demo.gif)
 
 ## Features

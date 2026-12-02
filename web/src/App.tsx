@@ -199,6 +199,15 @@ export function App() {
             >
               Team Join
             </button>
+
+            <a
+              className="btn-chip link-btn"
+              href="https://github.com/ieuforu/deskclub"
+              target="_blank"
+              rel="noreferrer"
+            >
+              GitHub ↗
+            </a>
           </div>
         </header>
       ) : (
