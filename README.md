@@ -4,6 +4,8 @@ A cozy lo-fi pixel studio where your **Claude Code** and **Codex** agents—and 
 
 Single Go binary with an embedded React shell and an independent `requestAnimationFrame` Canvas 2D pixel renderer.
 
+![deskclub studio demo](docs/demo.gif)
+
 ## Features
 
 - **Local Agent Watcher**: Incrementally tails `~/.claude` and `~/.codex` sessions using PID/open-file activity checks—no wrappers or hooks required.
