@@ -26,6 +26,8 @@ import (
 	"github.com/ieuforu/deskclub/server/internal/watcher"
 )
 
+var version = "dev"
+
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
@@ -34,6 +36,9 @@ func main() {
 			return
 		case "join":
 			runJoin(os.Args[2:])
+			return
+		case "version", "-v", "--version":
+			fmt.Printf("deskclub %s\n", version)
 			return
 		case "help", "-h", "--help":
 			printUsage()
@@ -50,6 +55,7 @@ Usage:
   deskclub [flags]                Run local studio watching Claude Code & Codex
   deskclub serve [flags]          Host a multi-room team relay server
   deskclub join <url> [flags]     Publish your local agents into a team room
+  deskclub version                Print version information
 
 Solo flags:
   --addr string       Listen address (default "127.0.0.1:7788")

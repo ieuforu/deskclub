@@ -22,24 +22,37 @@ Single Go binary with an embedded React shell and an independent `requestAnimati
 - `deskclub` extracts only coarse activity states (`editing`, `reading`, `running`, `thinking`, `waiting`, `error`, `idle`), safe tool verbs, approximate token deltas, and optional repo basenames.
 - Pass `--private` to redact repo names to `agent-1`, `agent-2`, etc.
 
-## Quickstart
+## Install
 
-Build the single binary (embeds `web/dist` via `go:embed`):
+Install a prebuilt single binary (macOS Apple Silicon/Intel & Linux arm64/amd64, SHA-256 verified):
 
 ```sh
-make build
+curl -fsSL https://raw.githubusercontent.com/ieuforu/deskclub/main/install.sh | sh
 ```
 
-Run the interactive 5-agent demo studio:
+Or download a binary directly from [GitHub Releases](https://github.com/ieuforu/deskclub/releases/latest).
+
+## Quickstart
+
+Run the interactive 5-agent demo studio immediately:
 
 ```sh
-./bin/deskclub --demo
+deskclub --demo
 ```
 
 Watch your real local Claude Code & Codex sessions:
 
 ```sh
-./bin/deskclub
+deskclub
+```
+
+### Build from source
+
+Requires Go 1.26+ and pnpm (`go:embed` bundles `web/dist` into a single binary):
+
+```sh
+make build
+./bin/deskclub --demo
 ```
 
 ### Team Room (`serve` + `join`)
@@ -47,13 +60,13 @@ Watch your real local Claude Code & Codex sessions:
 On a shared host:
 
 ```sh
-./bin/deskclub serve --addr :7788 --demo-room
+deskclub serve --addr :7788 --demo-room
 ```
 
 On each teammate's machine:
 
 ```sh
-./bin/deskclub join http://<server-host>:7788 --room studio --as alice
+deskclub join http://<server-host>:7788 --room studio --as alice
 ```
 
 ## Development & Tests
