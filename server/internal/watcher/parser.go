@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,11 +18,12 @@ import (
 )
 
 const (
-	initialTailBytes     int64 = 64 * 1024
-	activeIdleThreshold        = 45 * time.Second
-	waitingIdleThreshold       = 150 * time.Second
-	intensityWindow            = 30 * time.Second
-	endedGraceWindow           = 120 * time.Second
+	initialTailBytes         int64 = 64 * 1024
+	defaultMaxParseLineBytes       = 8 * 1024 * 1024
+	activeIdleThreshold            = 45 * time.Second
+	waitingIdleThreshold           = 150 * time.Second
+	intensityWindow                = 30 * time.Second
+	endedGraceWindow               = 120 * time.Second
 )
 
 type sessionCursor struct {
@@ -33,6 +35,7 @@ type sessionCursor struct {
 	toolKind     string
 	projectBase  string
 	startedAt    time.Time
+	hasStartedAt bool
 	lastEventAt  time.Time
 	lastFileMod  time.Time
 	recentTokens int64
@@ -41,21 +44,23 @@ type sessionCursor struct {
 
 // Scanner incrementally tails local Claude Code and Codex transcripts into sanitized AgentSnapshots.
 type Scanner struct {
-	paths       AgentPaths
-	owner       string
-	privateMode bool
-	checker     *activityChecker
-	cursors     map[string]*sessionCursor
+	paths        AgentPaths
+	owner        string
+	privateMode  bool
+	maxLineBytes int
+	checker      *activityChecker
+	cursors      map[string]*sessionCursor
 }
 
 // NewScanner creates a local transcript scanner.
 func NewScanner(paths AgentPaths, owner string, privateMode bool) *Scanner {
 	return &Scanner{
-		paths:       paths,
-		owner:       protocol.SanitizeHandle(owner, "local", 24),
-		privateMode: privateMode,
-		checker:     newActivityChecker(paths),
-		cursors:     make(map[string]*sessionCursor),
+		paths:        paths,
+		owner:        protocol.SanitizeHandle(owner, "local", 24),
+		privateMode:  privateMode,
+		maxLineBytes: defaultMaxParseLineBytes,
+		checker:      newActivityChecker(paths),
+		cursors:      make(map[string]*sessionCursor),
 	}
 }
 
@@ -212,7 +217,7 @@ func (c *sessionCursor) displayName(index int, privateMode bool) string {
 	if !privateMode && c.projectBase != "" {
 		return protocol.SanitizeHandle(c.projectBase, "agent", 24)
 	}
-	return "agent-" + string(rune('0'+(index%10)))
+	return "agent-" + strconv.Itoa(index)
 }
 
 func (s *Scanner) updateCursor(key, _ string, provider protocol.Provider, filePath string, info os.FileInfo, now time.Time) {
@@ -235,11 +240,10 @@ func (s *Scanner) updateCursor(key, _ string, provider protocol.Provider, filePa
 	if size < cur.offset {
 		cur.offset = 0
 	}
-	if !exists && size > initialTailBytes {
-		cur.offset = size - initialTailBytes
+	if exists && size == cur.offset {
+		return
 	}
-
-	if size == cur.offset {
+	if !exists && size == 0 {
 		return
 	}
 
@@ -249,41 +253,101 @@ func (s *Scanner) updateCursor(key, _ string, provider protocol.Provider, filePa
 	}
 	defer f.Close()
 
+	skipFirstPartial := false
+	if !exists && size > initialTailBytes {
+		hdrReader := bufio.NewReaderSize(io.LimitReader(f, initialTailBytes), int(initialTailBytes))
+		if hdrLine, hdrErr := hdrReader.ReadSlice('\n'); hdrErr == nil {
+			if trimmed := bytes.TrimSpace(hdrLine); len(trimmed) > 0 {
+				cur.applyLine(provider, trimmed, now)
+				cur.state = protocol.StateThinking
+				cur.toolKind = ""
+				cur.lastEventAt = info.ModTime()
+				cur.recentTokens = 0
+				cur.eventTimes = nil
+			}
+		}
+		cur.offset = size - initialTailBytes
+		var prev [1]byte
+		if _, err := f.ReadAt(prev[:], cur.offset-1); err != nil || prev[0] != '\n' {
+			skipFirstPartial = true
+		}
+	}
+
+	if size <= cur.offset {
+		return
+	}
+
 	if _, err := f.Seek(cur.offset, io.SeekStart); err != nil {
 		return
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, 2*1024*1024))
-	if err != nil {
-		return
+	maxLine := s.maxLineBytes
+	if maxLine <= 0 {
+		maxLine = defaultMaxParseLineBytes
 	}
 
 	// Only consume complete newline-terminated lines so half-written JSON lines wait for next poll.
-	lastNewline := bytes.LastIndexByte(data, '\n')
-	if lastNewline < 0 {
-		return
-	}
-	chunk := data[:lastNewline+1]
-	skipFirstPartial := !exists && cur.offset > 0
-	cur.offset += int64(lastNewline + 1)
+	reader := bufio.NewReaderSize(f, 64*1024)
+	firstLine := true
+	for {
+		frag, err := reader.ReadSlice('\n')
+		if err == nil {
+			cur.offset += int64(len(frag))
+			skip := skipFirstPartial && firstLine
+			firstLine = false
+			if skip {
+				continue
+			}
+			if line := bytes.TrimSpace(frag); len(line) > 0 {
+				cur.applyLine(provider, line, now)
+			}
+			continue
+		}
 
-	scanner := bufio.NewScanner(bytes.NewReader(chunk))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	lineNum := 0
-	for scanner.Scan() {
-		lineNum++
-		if skipFirstPartial && lineNum == 1 {
-			continue
+		if err != bufio.ErrBufferFull {
+			return
 		}
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
+
+		lineBytes := int64(len(frag))
+		skip := skipFirstPartial && firstLine
+		oversize := skip || len(frag) > maxLine
+		var lineBuf []byte
+		if !oversize {
+			lineBuf = append(make([]byte, 0, 128*1024), frag...)
 		}
-		if provider == protocol.ProviderClaude {
-			cur.applyClaudeLine(line, now)
-		} else {
-			cur.applyCodexLine(line, now)
+
+		for err == bufio.ErrBufferFull {
+			frag, err = reader.ReadSlice('\n')
+			lineBytes += int64(len(frag))
+			if !oversize {
+				if len(lineBuf)+len(frag) > maxLine {
+					oversize = true
+					lineBuf = nil
+				} else {
+					lineBuf = append(lineBuf, frag...)
+				}
+			}
 		}
+
+		if err != nil {
+			return
+		}
+
+		cur.offset += lineBytes
+		firstLine = false
+		if !oversize {
+			if line := bytes.TrimSpace(lineBuf); len(line) > 0 {
+				cur.applyLine(provider, line, now)
+			}
+		}
+	}
+}
+
+func (c *sessionCursor) applyLine(provider protocol.Provider, line []byte, fallbackNow time.Time) {
+	if provider == protocol.ProviderClaude {
+		c.applyClaudeLine(line, fallbackNow)
+	} else {
+		c.applyCodexLine(line, fallbackNow)
 	}
 }
 
@@ -301,6 +365,12 @@ func (c *sessionCursor) applyClaudeLine(line []byte, fallbackNow time.Time) {
 	}
 	if cwd, ok := raw["cwd"].(string); ok && cwd != "" {
 		c.projectBase = filepath.Base(cwd)
+	}
+	if !c.hasStartedAt {
+		if t, ok := parseOptionalTimestamp(raw["timestamp"]); ok {
+			c.startedAt = t
+			c.hasStartedAt = true
+		}
 	}
 	ts := parseTimestamp(raw["timestamp"], fallbackNow)
 	typ, _ := raw["type"].(string)
@@ -406,12 +476,27 @@ func (c *sessionCursor) applyCodexLine(line []byte, fallbackNow time.Time) {
 	if err := json.Unmarshal(line, &raw); err != nil {
 		return
 	}
+	if !c.hasStartedAt {
+		if t, ok := parseOptionalTimestamp(raw["timestamp"]); ok {
+			c.startedAt = t
+			c.hasStartedAt = true
+		}
+	}
 	ts := parseTimestamp(raw["timestamp"], fallbackNow)
 	typ, _ := raw["type"].(string)
 	payload, _ := raw["payload"].(map[string]any)
 
 	switch typ {
 	case "session_meta":
+		if t, ok := parseOptionalTimestamp(raw["timestamp"]); ok {
+			c.startedAt = t
+			c.hasStartedAt = true
+		} else if payload != nil {
+			if t, ok := parseOptionalTimestamp(payload["timestamp"]); ok {
+				c.startedAt = t
+				c.hasStartedAt = true
+			}
+		}
 		if payload != nil {
 			if cwd, _ := payload["cwd"].(string); cwd != "" {
 				c.projectBase = filepath.Base(cwd)
@@ -512,15 +597,22 @@ func classifyToolName(raw string) (protocol.ActivityState, string) {
 	}
 }
 
-func parseTimestamp(v any, fallback time.Time) time.Time {
+func parseOptionalTimestamp(v any) (time.Time, bool) {
 	s, ok := v.(string)
 	if !ok || s == "" {
-		return fallback
+		return time.Time{}, false
 	}
 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		return t
+		return t, true
 	}
 	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func parseTimestamp(v any, fallback time.Time) time.Time {
+	if t, ok := parseOptionalTimestamp(v); ok {
 		return t
 	}
 	return fallback

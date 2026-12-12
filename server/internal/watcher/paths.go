@@ -29,7 +29,6 @@ func (p AgentPaths) codexHome() string { return filepath.Join(p.Home, ".codex") 
 func (p AgentPaths) codexSessionRoots() []string {
 	return []string{
 		filepath.Join(p.codexHome(), "sessions"),
-		filepath.Join(p.codexHome(), "archived_sessions"),
 	}
 }
 func (p AgentPaths) codexWriterLocksDir() string {

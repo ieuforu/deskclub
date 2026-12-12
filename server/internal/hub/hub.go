@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ const (
 	subscriberQueueSize = 32
 	maxFeedEntries      = 20
 	maxAgentsPerMember  = 16
+	maxRooms            = 256
 	defaultMemberTTL    = 15 * time.Second
 )
 
@@ -39,6 +41,7 @@ type Hub struct {
 	mu        sync.Mutex
 	mode      string
 	memberTTL time.Duration
+	maxRooms  int
 	rooms     map[string]*roomState
 	seq       int64
 }
@@ -48,13 +51,24 @@ func New(mode string) *Hub {
 	return &Hub{
 		mode:      mode,
 		memberTTL: defaultMemberTTL,
+		maxRooms:  maxRooms,
 		rooms:     make(map[string]*roomState),
 	}
 }
 
-func (h *Hub) getOrCreateRoomLocked(name string) *roomState {
+func (h *Hub) getOrCreateRoomLocked(name string, force bool) *roomState {
 	if r, ok := h.rooms[name]; ok {
 		return r
+	}
+	if !force && h.maxRooms > 0 && len(h.rooms) >= h.maxRooms {
+		for k, rm := range h.rooms {
+			if !rm.demoEnabled && len(rm.members) == 0 && len(rm.subscribers) == 0 {
+				delete(h.rooms, k)
+			}
+		}
+		if len(h.rooms) >= h.maxRooms {
+			return nil
+		}
 	}
 	r := &roomState{
 		name:        name,
@@ -70,7 +84,7 @@ func (h *Hub) getOrCreateRoomLocked(name string) *roomState {
 func (h *Hub) EnableDemo(roomName string, enabled bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	r := h.getOrCreateRoomLocked(roomName)
+	r := h.getOrCreateRoomLocked(roomName, true)
 	r.demoEnabled = enabled
 }
 
@@ -79,10 +93,26 @@ func (h *Hub) SetMemberAgents(roomName, sourceID, owner string, agents []protoco
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	r := h.getOrCreateRoomLocked(roomName)
+	r := h.getOrCreateRoomLocked(roomName, false)
+	if r == nil {
+		return
+	}
 	now := time.Now()
 	sanitizedOwner := protocol.SanitizeHandle(owner, "member", 24)
-	clean := sanitizeAgentList(sourceID, sanitizedOwner, agents, now.UnixMilli())
+	existing := r.members[sourceID]
+	var prevAgents []protocol.AgentSnapshot
+	if existing != nil {
+		prevAgents = existing.agents
+	}
+	clean := sanitizeAgentList(sourceID, sanitizedOwner, agents, now.UnixMilli(), prevAgents)
+
+	if existing != nil &&
+		existing.owner == sanitizedOwner &&
+		existing.persistent == persistent &&
+		reflect.DeepEqual(existing.agents, clean) {
+		existing.lastSeen = now
+		return
+	}
 
 	r.members[sourceID] = &memberBucket{
 		owner:      sanitizedOwner,
@@ -108,12 +138,23 @@ func (h *Hub) RemoveMember(roomName, sourceID string) {
 	h.commitAndBroadcastLocked(r, time.Now())
 }
 
-// Snapshot returns the current snapshot for roomName.
+// Snapshot returns the current snapshot for roomName without allocating a new room entry.
 func (h *Hub) Snapshot(roomName string) protocol.RoomSnapshot {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	r := h.getOrCreateRoomLocked(roomName)
-	return h.buildSnapshotLocked(r, time.Now())
+	now := time.Now()
+	r, ok := h.rooms[roomName]
+	if !ok {
+		return protocol.RoomSnapshot{
+			Room:       roomName,
+			Mode:       h.mode,
+			Revision:   0,
+			ServerTime: now.UnixMilli(),
+			Agents:     []protocol.AgentSnapshot{},
+			Feed:       []protocol.EventLogEntry{},
+		}
+	}
+	return h.buildSnapshotLocked(r, now)
 }
 
 // Subscribe atomically registers a subscriber and delivers the current snapshot without missing updates.
@@ -121,10 +162,24 @@ func (h *Hub) Subscribe(roomName string) (protocol.RoomSnapshot, <-chan protocol
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	r := h.getOrCreateRoomLocked(roomName)
+	now := time.Now()
+	r := h.getOrCreateRoomLocked(roomName, false)
+	if r == nil {
+		ch := make(chan protocol.RoomSnapshot)
+		close(ch)
+		return protocol.RoomSnapshot{
+			Room:       roomName,
+			Mode:       h.mode,
+			Revision:   0,
+			ServerTime: now.UnixMilli(),
+			Agents:     []protocol.AgentSnapshot{},
+			Feed:       []protocol.EventLogEntry{},
+		}, ch, func() {}
+	}
+
 	ch := make(chan protocol.RoomSnapshot, subscriberQueueSize)
 	r.subscribers[ch] = struct{}{}
-	snap := h.buildSnapshotLocked(r, time.Now())
+	snap := h.buildSnapshotLocked(r, now)
 
 	unsubscribe := func() {
 		h.mu.Lock()
@@ -137,7 +192,7 @@ func (h *Hub) Subscribe(roomName string) (protocol.RoomSnapshot, <-chan protocol
 	return snap, ch, unsubscribe
 }
 
-// RunReaper periodically evicts stale non-persistent remote publisher buckets.
+// RunReaper periodically evicts stale non-persistent remote publisher buckets and empty rooms.
 func (h *Hub) RunReaper(ctx context.Context) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
@@ -156,7 +211,7 @@ func (h *Hub) reapExpired(now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	for _, r := range h.rooms {
+	for name, r := range h.rooms {
 		removed := false
 		for id, bucket := range r.members {
 			if bucket.persistent {
@@ -170,6 +225,9 @@ func (h *Hub) reapExpired(now time.Time) {
 		if removed {
 			h.commitAndBroadcastLocked(r, now)
 		}
+		if !r.demoEnabled && len(r.members) == 0 && len(r.subscribers) == 0 {
+			delete(h.rooms, name)
+		}
 	}
 }
 
@@ -178,6 +236,9 @@ func (h *Hub) commitAndBroadcastLocked(r *roomState, now time.Time) {
 	agents := h.collectAgentsLocked(r)
 	h.appendFeedTransitionsLocked(r, agents, now)
 
+	feed := make([]protocol.EventLogEntry, len(r.feed))
+	copy(feed, r.feed)
+
 	snap := protocol.RoomSnapshot{
 		Room:        r.name,
 		Mode:        h.mode,
@@ -185,7 +246,7 @@ func (h *Hub) commitAndBroadcastLocked(r *roomState, now time.Time) {
 		ServerTime:  now.UnixMilli(),
 		DemoEnabled: r.demoEnabled,
 		Agents:      agents,
-		Feed:        append([]protocol.EventLogEntry(nil), r.feed...),
+		Feed:        feed,
 	}
 
 	for ch := range r.subscribers {
@@ -199,6 +260,9 @@ func (h *Hub) commitAndBroadcastLocked(r *roomState, now time.Time) {
 }
 
 func (h *Hub) buildSnapshotLocked(r *roomState, now time.Time) protocol.RoomSnapshot {
+	feed := make([]protocol.EventLogEntry, len(r.feed))
+	copy(feed, r.feed)
+
 	return protocol.RoomSnapshot{
 		Room:        r.name,
 		Mode:        h.mode,
@@ -206,12 +270,12 @@ func (h *Hub) buildSnapshotLocked(r *roomState, now time.Time) protocol.RoomSnap
 		ServerTime:  now.UnixMilli(),
 		DemoEnabled: r.demoEnabled,
 		Agents:      h.collectAgentsLocked(r),
-		Feed:        append([]protocol.EventLogEntry(nil), r.feed...),
+		Feed:        feed,
 	}
 }
 
 func (h *Hub) collectAgentsLocked(r *roomState) []protocol.AgentSnapshot {
-	var all []protocol.AgentSnapshot
+	all := make([]protocol.AgentSnapshot, 0)
 	for _, bucket := range r.members {
 		all = append(all, bucket.agents...)
 	}
@@ -255,10 +319,18 @@ func (h *Hub) appendFeedTransitionsLocked(r *roomState, agents []protocol.AgentS
 	}
 }
 
-func sanitizeAgentList(sourceID, owner string, agents []protocol.AgentSnapshot, nowMs int64) []protocol.AgentSnapshot {
+func sanitizeAgentList(sourceID, owner string, agents []protocol.AgentSnapshot, nowMs int64, prevAgents []protocol.AgentSnapshot) []protocol.AgentSnapshot {
 	if len(agents) > maxAgentsPerMember {
 		agents = agents[:maxAgentsPerMember]
 	}
+	var prevByID map[string]protocol.AgentSnapshot
+	if len(prevAgents) > 0 {
+		prevByID = make(map[string]protocol.AgentSnapshot, len(prevAgents))
+		for _, p := range prevAgents {
+			prevByID[p.ID] = p
+		}
+	}
+
 	out := make([]protocol.AgentSnapshot, 0, len(agents))
 	for i, a := range agents {
 		state := protocol.NormalizeState(a.State)
@@ -271,19 +343,20 @@ func sanitizeAgentList(sourceID, owner string, agents []protocol.AgentSnapshot, 
 		if a.Owner != "" && (sourceID == "local" || sourceID == "demo") {
 			agentOwner = protocol.SanitizeHandle(a.Owner, owner, 24)
 		}
+		prev, hasPrev := prevByID[id]
 		startedAt := a.StartedAt
 		if startedAt <= 0 {
-			startedAt = nowMs
-		}
-		updatedAt := a.UpdatedAt
-		if updatedAt <= 0 {
-			updatedAt = nowMs
+			if hasPrev {
+				startedAt = prev.StartedAt
+			} else {
+				startedAt = nowMs
+			}
 		}
 		tokens := a.RecentTokens
 		if tokens < 0 {
 			tokens = 0
 		}
-		out = append(out, protocol.AgentSnapshot{
+		candidate := protocol.AgentSnapshot{
 			ID:           id,
 			Owner:        agentOwner,
 			Provider:     protocol.NormalizeProvider(a.Provider),
@@ -294,9 +367,31 @@ func sanitizeAgentList(sourceID, owner string, agents []protocol.AgentSnapshot, 
 			Intensity:    protocol.ClampIntensity(a.Intensity),
 			RecentTokens: tokens,
 			StartedAt:    startedAt,
-			UpdatedAt:    updatedAt,
+			UpdatedAt:    a.UpdatedAt,
 			IsDemo:       a.IsDemo,
-		})
+		}
+		if candidate.UpdatedAt <= 0 {
+			if hasPrev && sameAgentSemanticFields(prev, candidate) {
+				candidate.UpdatedAt = prev.UpdatedAt
+			} else {
+				candidate.UpdatedAt = nowMs
+			}
+		}
+		out = append(out, candidate)
 	}
 	return out
+}
+
+func sameAgentSemanticFields(a, b protocol.AgentSnapshot) bool {
+	return a.ID == b.ID &&
+		a.Owner == b.Owner &&
+		a.Provider == b.Provider &&
+		a.Name == b.Name &&
+		a.State == b.State &&
+		a.ToolKind == b.ToolKind &&
+		a.StatusText == b.StatusText &&
+		a.Intensity == b.Intensity &&
+		a.RecentTokens == b.RecentTokens &&
+		a.StartedAt == b.StartedAt &&
+		a.IsDemo == b.IsDemo
 }

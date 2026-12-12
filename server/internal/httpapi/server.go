@@ -8,7 +8,9 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"path"
+	"reflect"
 	"strings"
 	"time"
 
@@ -21,8 +23,9 @@ import (
 )
 
 const (
-	maxPublishBytes = 64 * 1024
-	wsHeartbeat     = 25 * time.Second
+	maxPublishBytes             = 64 * 1024
+	wsHeartbeat                 = 25 * time.Second
+	defaultPublisherReadTimeout = 30 * time.Second
 )
 
 // DemoController handles interactive demo room triggers.
@@ -32,14 +35,20 @@ type DemoController interface {
 
 // Config configures the deskclub HTTP/WebSocket server.
 type Config struct {
-	Hub      *hub.Hub
-	Demo     DemoController
-	DemoRoom string
+	Hub                  *hub.Hub
+	Demo                 DemoController
+	DemoRoom             string
+	AllowedOrigins       []string
+	PublisherReadTimeout time.Duration
 }
 
 // NewHandler builds the HTTP router for deskclub APIs, WebSockets, and embedded SPA assets.
 func NewHandler(cfg Config) http.Handler {
 	mux := http.NewServeMux()
+	pubReadTimeout := cfg.PublisherReadTimeout
+	if pubReadTimeout <= 0 {
+		pubReadTimeout = defaultPublisherReadTimeout
+	}
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -56,11 +65,11 @@ func NewHandler(cfg Config) http.Handler {
 	})
 
 	mux.HandleFunc("GET /api/v1/rooms/{room}/ws", func(w http.ResponseWriter, r *http.Request) {
-		handleViewerWS(w, r, cfg.Hub)
+		handleViewerWS(w, r, cfg.Hub, cfg.AllowedOrigins)
 	})
 
 	mux.HandleFunc("GET /api/v1/rooms/{room}/publish", func(w http.ResponseWriter, r *http.Request) {
-		handlePublisherWS(w, r, cfg.Hub)
+		handlePublisherWS(w, r, cfg.Hub, pubReadTimeout)
 	})
 
 	mux.HandleFunc("POST /api/v1/rooms/{room}/demo", func(w http.ResponseWriter, r *http.Request) {
@@ -69,7 +78,7 @@ func NewHandler(cfg Config) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_room"})
 			return
 		}
-		if cfg.Demo == nil || (cfg.DemoRoom != "" && cfg.DemoRoom != room) {
+		if isDemoDisabled(cfg.Demo) || (cfg.DemoRoom != "" && cfg.DemoRoom != room) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "demo_disabled"})
 			return
 		}
@@ -91,15 +100,65 @@ func NewHandler(cfg Config) http.Handler {
 	return mux
 }
 
-func handleViewerWS(w http.ResponseWriter, r *http.Request, h *hub.Hub) {
+func isDemoDisabled(d DemoController) bool {
+	if d == nil {
+		return true
+	}
+	v := reflect.ValueOf(d)
+	return v.Kind() == reflect.Ptr && v.IsNil()
+}
+
+func authorizeWSOrigin(r *http.Request, allowedOrigins []string) ([]string, bool) {
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
+		return nil, true
+	}
+	if len(origins) > 1 {
+		return nil, false
+	}
+	raw := strings.TrimSpace(origins[0])
+	if raw == "" {
+		return nil, true
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, false
+	}
+	if r.Host != "" && strings.EqualFold(u.Host, r.Host) {
+		return nil, true
+	}
+	for _, allowed := range allowedOrigins {
+		allowed = strings.TrimSpace(allowed)
+		if allowed == "" {
+			continue
+		}
+		if strings.Contains(allowed, "://") {
+			if strings.EqualFold(allowed, u.Scheme+"://"+u.Host) {
+				return []string{u.Scheme + "://" + u.Host}, true
+			}
+		} else if strings.EqualFold(allowed, u.Host) {
+			return []string{u.Host}, true
+		}
+	}
+	return nil, false
+}
+
+func handleViewerWS(w http.ResponseWriter, r *http.Request, h *hub.Hub, allowedOrigins []string) {
 	room, ok := protocol.NormalizeRoom(r.PathValue("room"))
 	if !ok {
 		http.Error(w, "invalid room", http.StatusBadRequest)
 		return
 	}
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
+	patterns, ok := authorizeWSOrigin(r, allowedOrigins)
+	if !ok {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	var acceptOpts *websocket.AcceptOptions
+	if len(patterns) > 0 {
+		acceptOpts = &websocket.AcceptOptions{OriginPatterns: patterns}
+	}
+	conn, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
 		return
 	}
@@ -144,15 +203,17 @@ func writeSnapshotWS(ctx context.Context, conn *websocket.Conn, snap protocol.Ro
 	return wsjson.Write(writeCtx, conn, snap)
 }
 
-func handlePublisherWS(w http.ResponseWriter, r *http.Request, h *hub.Hub) {
+func handlePublisherWS(w http.ResponseWriter, r *http.Request, h *hub.Hub, readTimeout time.Duration) {
 	room, ok := protocol.NormalizeRoom(r.PathValue("room"))
 	if !ok {
 		http.Error(w, "invalid room", http.StatusBadRequest)
 		return
 	}
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
+	if _, ok := authorizeWSOrigin(r, nil); !ok {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -163,8 +224,11 @@ func handlePublisherWS(w http.ResponseWriter, r *http.Request, h *hub.Hub) {
 	defer h.RemoveMember(room, sourceID)
 
 	for {
+		readCtx, cancel := context.WithTimeout(r.Context(), readTimeout)
 		var payload protocol.PublishPayload
-		if err := wsjson.Read(r.Context(), conn, &payload); err != nil {
+		err := wsjson.Read(readCtx, conn, &payload)
+		cancel()
+		if err != nil {
 			return
 		}
 		h.SetMemberAgents(room, sourceID, payload.Owner, payload.Agents, false)

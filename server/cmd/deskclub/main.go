@@ -20,8 +20,8 @@ import (
 	"github.com/coder/websocket/wsjson"
 
 	"github.com/ieuforu/deskclub/server/internal/demo"
-	"github.com/ieuforu/deskclub/server/internal/hub"
 	"github.com/ieuforu/deskclub/server/internal/httpapi"
+	"github.com/ieuforu/deskclub/server/internal/hub"
 	"github.com/ieuforu/deskclub/server/internal/protocol"
 	"github.com/ieuforu/deskclub/server/internal/watcher"
 )
@@ -58,15 +58,17 @@ Usage:
   deskclub version                Print version information
 
 Solo flags:
-  --addr string       Listen address (default "127.0.0.1:7788")
-  --room string       Studio room name (default "studio")
-  --as string         Your display handle (default current user)
-  --private           Redact project names to agent-1, agent-2, ...
-  --demo              Run with simulated crew (no local agent required)
+  --addr string              Listen address (default "127.0.0.1:7788")
+  --room string              Studio room name (default "studio")
+  --as string                Your display handle (default current user)
+  --private                  Redact project names to agent-1, agent-2, ...
+  --demo                     Run with simulated crew (no local agent required)
+  --allowed-origins string   Comma-separated extra WebSocket origins
 
 Serve flags:
-  --addr string       Listen address (default ":7788")
-  --demo-room         Enable live demo simulator at /?room=demo
+  --addr string              Listen address (default ":7788")
+  --demo-room                Enable live demo simulator at /?room=demo
+  --allowed-origins string   Comma-separated extra WebSocket origins
 
 Join flags:
   --room string       Target room slug (default "studio")
@@ -82,6 +84,7 @@ func runSolo(args []string) {
 	owner := fs.String("as", defaultOwner(), "display handle")
 	privateMode := fs.Bool("private", false, "redact project names")
 	demoMode := fs.Bool("demo", false, "run built-in demo crew")
+	allowedOrigins := fs.String("allowed-origins", "", "comma-separated extra WebSocket origins")
 	_ = fs.Parse(args)
 
 	room, ok := protocol.NormalizeRoom(*roomRaw)
@@ -95,10 +98,8 @@ func runSolo(args []string) {
 	}
 
 	h := hub.New(mode)
-	sim := demo.NewSimulator(func(agents []protocol.AgentSnapshot) {
-		h.SetMemberAgents(room, "demo", *owner, agents, true)
-	})
-	h.EnableDemo(room, *demoMode)
+	var demoCtrl httpapi.DemoController
+	var demoRoom string
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -106,6 +107,12 @@ func runSolo(args []string) {
 	go h.RunReaper(ctx)
 
 	if *demoMode {
+		demoRoom = room
+		sim := demo.NewSimulator(func(agents []protocol.AgentSnapshot) {
+			h.SetMemberAgents(room, "demo", *owner, agents, true)
+		})
+		h.EnableDemo(room, true)
+		demoCtrl = sim
 		go sim.Run(ctx)
 	} else {
 		w := watcher.New(*owner, *privateMode)
@@ -115,9 +122,10 @@ func runSolo(args []string) {
 	}
 
 	handler := httpapi.NewHandler(httpapi.Config{
-		Hub:      h,
-		Demo:     sim,
-		DemoRoom: room,
+		Hub:            h,
+		Demo:           demoCtrl,
+		DemoRoom:       demoRoom,
+		AllowedOrigins: splitCSV(*allowedOrigins),
 	})
 
 	serveHTTP(ctx, *addr, handler, func(bound string) {
@@ -135,10 +143,11 @@ func runServe(args []string) {
 	fs := flag.NewFlagSet("deskclub serve", flag.ExitOnError)
 	addr := fs.String("addr", ":7788", "listen address")
 	demoRoom := fs.Bool("demo-room", false, "enable interactive demo at ?room=demo")
+	allowedOrigins := fs.String("allowed-origins", "", "comma-separated extra WebSocket origins")
 	_ = fs.Parse(args)
 
 	h := hub.New("serve")
-	var sim *demo.Simulator
+	var demoCtrl httpapi.DemoController
 	var demoSlug string
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -147,17 +156,19 @@ func runServe(args []string) {
 
 	if *demoRoom {
 		demoSlug = "demo"
-		sim = demo.NewSimulator(func(agents []protocol.AgentSnapshot) {
+		sim := demo.NewSimulator(func(agents []protocol.AgentSnapshot) {
 			h.SetMemberAgents(demoSlug, "demo", "studio", agents, true)
 		})
 		h.EnableDemo(demoSlug, true)
+		demoCtrl = sim
 		go sim.Run(ctx)
 	}
 
 	handler := httpapi.NewHandler(httpapi.Config{
-		Hub:      h,
-		Demo:     sim,
-		DemoRoom: demoSlug,
+		Hub:            h,
+		Demo:           demoCtrl,
+		DemoRoom:       demoSlug,
+		AllowedOrigins: splitCSV(*allowedOrigins),
 	})
 
 	serveHTTP(ctx, *addr, handler, func(bound string) {
@@ -249,6 +260,7 @@ func publishSession(ctx context.Context, wsURL, owner string, current *[]protoco
 		return err
 	}
 	defer conn.CloseNow()
+	ctx = conn.CloseRead(ctx)
 
 	send := func(agents []protocol.AgentSnapshot) error {
 		writeCtx, wCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -316,6 +328,8 @@ func serveHTTP(ctx context.Context, addr string, handler http.Handler, onListen 
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 
 	onListen(ln.Addr().String())
@@ -335,6 +349,20 @@ func serveHTTP(ctx context.Context, addr string, handler http.Handler, onListen 
 			log.Fatalf("server error: %v", err)
 		}
 	}
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func displayHost(bound string) string {

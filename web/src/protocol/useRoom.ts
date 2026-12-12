@@ -32,6 +32,7 @@ export function useRoom(room: string): {
       socket.onopen = () => {
         if (cancelled) return;
         attempt = 0;
+        revisionRef.current = -1;
         setStatus('live');
       };
 

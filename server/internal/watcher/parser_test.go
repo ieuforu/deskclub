@@ -3,6 +3,7 @@ package watcher
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -165,5 +166,190 @@ func TestCodexParsingAndPrivateRedaction(t *testing.T) {
 	snaps = scanner.Scan(now.Add(2 * time.Second))
 	if snaps[0].State != protocol.StateWaiting {
 		t.Fatalf("expected waiting state on task_complete, got %+v", snaps[0])
+	}
+}
+
+func TestLargeOver2MBJSONLLinesAdvanceWithoutDeadlock(t *testing.T) {
+	home := t.TempDir()
+	sessionID := "22222222-3333-4444-5555-666666666666"
+	projDir := filepath.Join(home, ".claude", "projects", "-Users-dev-large")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessDir := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	transcript := filepath.Join(projDir, sessionID+".jsonl")
+	now := time.Now().UTC()
+	ts := now.Format(time.RFC3339)
+
+	startLine := `{"type":"user","cwd":"/Users/dev/large-repo","timestamp":"` + ts + `","message":{"role":"user","content":"start"}}` + "\n"
+	if err := os.WriteFile(transcript, []byte(startLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessDir, "5150.json"), []byte(`{"sessionId":"`+sessionID+`","pid":5150}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	scanner := NewScanner(AgentPaths{Home: home}, "alice", false)
+	// Cap maxLineBytes to 1 MiB here so a 2.5 MiB line exercises the zero-deadlock drain path too.
+	scanner.maxLineBytes = 1024 * 1024
+	scanner.checker.isPIDAlive = func(pid int) bool { return pid == 5150 }
+	scanner.checker.openFileNames = func([]string) map[string]struct{} { return map[string]struct{}{} }
+
+	snaps := scanner.Scan(now)
+	if len(snaps) != 1 || snaps[0].Name != "large-repo" {
+		t.Fatalf("unexpected initial snapshot: %+v", snaps)
+	}
+
+	// Write a half-written >2 MB line WITHOUT newline first: offset must wait until '\n' arrives.
+	hugeBlob := strings.Repeat("A", 2*1024*1024+300*1024)
+	partialHuge := `{"type":"user","timestamp":"` + ts + `","message":{"role":"user","content":[{"type":"tool_result","content":"` + hugeBlob
+	f, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(partialHuge); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	key := "claude:" + sessionID
+	offsetBefore := scanner.cursors[key].offset
+	_ = scanner.Scan(now.Add(1 * time.Second))
+	if scanner.cursors[key].offset != offsetBefore {
+		t.Fatalf("expected offset not to advance on unfinished >2MB line: got %d want %d", scanner.cursors[key].offset, offsetBefore)
+	}
+
+	// Finish the >2 MB line with '\n' and append an Edit tool_use line right after it.
+	tailAfterHuge := `"}]}}` + "\n" +
+		`{"type":"assistant","timestamp":"` + ts + `","message":{"role":"assistant","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"main.go"}}]}}` + "\n"
+	f, err = os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(tailAfterHuge); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	info, err := os.Stat(transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snaps = scanner.Scan(now.Add(2 * time.Second))
+	if snaps[0].State != protocol.StateEditing || snaps[0].ToolKind != "Edit" {
+		t.Fatalf("expected Edit line after >2MB line to be processed, got %+v", snaps[0])
+	}
+	if scanner.cursors[key].offset != info.Size() {
+		t.Fatalf("expected cursor offset %d to equal file size %d", scanner.cursors[key].offset, info.Size())
+	}
+}
+
+func TestLargeOver64KBCodexFilePreservesSessionMetaAndLsofCache(t *testing.T) {
+	home := t.TempDir()
+	sessionID := "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+	codexDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "12")
+	archivedDir := filepath.Join(home, ".codex", "archived_sessions")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(archivedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put a rollout in archived_sessions that would look active if scanned; it must be ignored.
+	archivedID := "99999999-8888-7777-6666-555555555555"
+	archivedFile := filepath.Join(archivedDir, "rollout-2026-12-12T09-00-00-"+archivedID+".jsonl")
+	now := time.Now().UTC().Truncate(time.Second)
+	startTime := now.Add(-45 * time.Minute)
+	if err := os.WriteFile(archivedFile, []byte(`{"timestamp":"`+now.Format(time.RFC3339)+`","type":"session_meta","payload":{"id":"`+archivedID+`","cwd":"/Users/dev/archived-proj"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a >64 KB live Codex rollout where session_meta is at byte 0 and >90 KB of history follows.
+	rollout := filepath.Join(codexDir, "rollout-2026-12-12T10-00-00-"+sessionID+".jsonl")
+	var buf strings.Builder
+	buf.WriteString(`{"timestamp":"` + startTime.Format(time.RFC3339) + `","type":"session_meta","payload":{"id":"` + sessionID + `","cwd":"/Users/dev/work/keep-my-cwd"}}` + "\n")
+	paddingLine := `{"timestamp":"` + startTime.Add(time.Minute).Format(time.RFC3339) + `","type":"event_msg","payload":{"type":"agent_reasoning","text":"` + strings.Repeat("x", 1024) + `"}}` + "\n"
+	for buf.Len() < 96*1024 {
+		buf.WriteString(paddingLine)
+	}
+	buf.WriteString(`{"timestamp":"` + now.Format(time.RFC3339) + `","type":"response_item","payload":{"type":"function_call","name":"apply_patch","arguments":"{}"}}` + "\n")
+
+	if err := os.WriteFile(rollout, []byte(buf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	scanner := NewScanner(AgentPaths{Home: home}, "soren", false)
+	scanner.checker.isPIDAlive = func(int) bool { return false }
+	lsofCalls := 0
+	scanner.checker.openFileNames = func([]string) map[string]struct{} {
+		lsofCalls++
+		return map[string]struct{}{filepath.Base(rollout): {}}
+	}
+
+	snaps := scanner.Scan(now)
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 live codex session (archived ignored), got %+v", snaps)
+	}
+	if snaps[0].Name != "keep-my-cwd" {
+		t.Fatalf("expected cwd projectBase preserved from offset 0 on >64KB file, got %q", snaps[0].Name)
+	}
+	if snaps[0].StartedAt != startTime.UnixMilli() {
+		t.Fatalf("expected startedAt %d from session_meta, got %d", startTime.UnixMilli(), snaps[0].StartedAt)
+	}
+	if snaps[0].State != protocol.StateEditing || snaps[0].ToolKind != "Edit" {
+		t.Fatalf("expected latest tail state editing/Edit, got %+v", snaps[0])
+	}
+
+	// Scans within 5s must hit the activityChecker cache without re-invoking openFileNames.
+	_ = scanner.Scan(now.Add(1 * time.Second))
+	_ = scanner.Scan(now.Add(4 * time.Second))
+	if lsofCalls != 1 {
+		t.Fatalf("expected 1 openFileNames call within 5s cache TTL, got %d", lsofCalls)
+	}
+	_ = scanner.Scan(now.Add(6 * time.Second))
+	if lsofCalls != 2 {
+		t.Fatalf("expected cache refresh after 5s TTL (2 calls), got %d", lsofCalls)
+	}
+
+	// Verify displayName formatting for double-digit agent indices.
+	cur := &sessionCursor{}
+	if got := cur.displayName(10, true); got != "agent-10" {
+		t.Fatalf("expected agent-10, got %q", got)
+	}
+	if got := cur.displayName(12, true); got != "agent-12" {
+		t.Fatalf("expected agent-12, got %q", got)
+	}
+}
+
+func TestLsofOpenFileNamesDetectsOpenFile(t *testing.T) {
+	if _, err := exec.LookPath("lsof"); err != nil {
+		t.Skip("lsof not installed in PATH")
+	}
+
+	dir := t.TempDir()
+	openPath := filepath.Join(dir, "11111111-2222-3333-4444-555555555555.lock")
+	closedPath := filepath.Join(dir, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.lock")
+
+	f, err := os.OpenFile(openPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	if err := os.WriteFile(closedPath, []byte("closed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	names := lsofOpenFileNames([]string{openPath, closedPath})
+	if _, ok := names[filepath.Base(openPath)]; !ok {
+		t.Fatalf("expected lsofOpenFileNames to detect open file %s, got %v", filepath.Base(openPath), names)
+	}
+	if _, ok := names[filepath.Base(closedPath)]; ok {
+		t.Fatalf("expected closed file %s not to appear in %v", filepath.Base(closedPath), names)
 	}
 }

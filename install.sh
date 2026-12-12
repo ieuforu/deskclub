@@ -50,9 +50,11 @@ if command -v sha256sum >/dev/null 2>&1; then
   ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
 elif command -v shasum >/dev/null 2>&1; then
   ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+elif command -v openssl >/dev/null 2>&1; then
+  ACTUAL="$(openssl dgst -sha256 "${TMP_DIR}/${ASSET}" | sed 's/^.*= *//')"
 else
-  printf 'Warning: sha256sum/shasum not found, skipping checksum verification\n' >&2
-  ACTUAL="$EXPECTED"
+  echo "Error: sha256sum, shasum, or openssl is required to verify checksums" >&2
+  exit 1
 fi
 
 if [ "$ACTUAL" != "$EXPECTED" ]; then

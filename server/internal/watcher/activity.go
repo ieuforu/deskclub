@@ -15,6 +15,7 @@ import (
 const (
 	defaultRecentWriteWindow = 120 * time.Second
 	lsofTimeout              = 1500 * time.Millisecond
+	lsofCacheTTL             = 5 * time.Second
 )
 
 type activityChecker struct {
@@ -22,6 +23,10 @@ type activityChecker struct {
 	recentWriteWindow time.Duration
 	isPIDAlive        func(pid int) bool
 	openFileNames     func(paths []string) map[string]struct{}
+
+	cachedOpenNames map[string]struct{}
+	cachedOpenAt    time.Time
+	cachedTargets   []string
 }
 
 func newActivityChecker(paths AgentPaths) *activityChecker {
@@ -35,7 +40,7 @@ func newActivityChecker(paths AgentPaths) *activityChecker {
 
 func (a *activityChecker) snapshot(now time.Time, codexTargets []string) activitySnapshot {
 	running := a.runningClaudeSessions()
-	for id := range a.runningCodexSessions(codexTargets) {
+	for id := range a.runningCodexSessions(now, codexTargets) {
 		running[id] = struct{}{}
 	}
 	return activitySnapshot{
@@ -96,19 +101,43 @@ func (a *activityChecker) runningClaudeSessions() map[string]struct{} {
 	return out
 }
 
-func (a *activityChecker) runningCodexSessions(recentRollouts []string) map[string]struct{} {
+func (a *activityChecker) runningCodexSessions(now time.Time, recentRollouts []string) map[string]struct{} {
 	out := make(map[string]struct{})
 	targets := append(a.paths.codexWriterLocks(), recentRollouts...)
 	if len(targets) == 0 {
 		return out
 	}
-	names := a.openFileNames(targets)
+	var names map[string]struct{}
+	if a.cachedOpenNames != nil &&
+		!a.cachedOpenAt.IsZero() &&
+		now.Sub(a.cachedOpenAt) >= 0 &&
+		now.Sub(a.cachedOpenAt) < lsofCacheTTL &&
+		sameStrings(a.cachedTargets, targets) {
+		names = a.cachedOpenNames
+	} else {
+		names = a.openFileNames(targets)
+		a.cachedOpenNames = names
+		a.cachedOpenAt = now
+		a.cachedTargets = append([]string(nil), targets...)
+	}
 	for name := range names {
 		if id := codexSessionIDFromFileName(name); id != "" {
 			out[id] = struct{}{}
 		}
 	}
 	return out
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func defaultPIDAlive(pid int) bool {
@@ -121,6 +150,10 @@ func lsofOpenFileNames(paths []string) map[string]struct{} {
 	if len(paths) == 0 {
 		return out
 	}
+	lsofPath, err := exec.LookPath("lsof")
+	if err != nil {
+		return out
+	}
 	// Limit paths passed to lsof to keep command invocations small and fast.
 	if len(paths) > 128 {
 		paths = paths[:128]
@@ -129,7 +162,7 @@ func lsofOpenFileNames(paths []string) map[string]struct{} {
 	defer cancel()
 
 	args := append([]string{"-Fn", "--"}, paths...)
-	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", args...)
+	cmd := exec.CommandContext(ctx, lsofPath, args...)
 	data, err := cmd.Output()
 	if err != nil && len(data) == 0 {
 		return out
