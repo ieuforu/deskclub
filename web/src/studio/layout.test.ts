@@ -31,4 +31,13 @@ describe('assignDeskSlots', () => {
     const b = [makeAgent('gamma'), makeAgent('alpha'), makeAgent('beta')];
     expect(Array.from(assignDeskSlots(a).entries())).toEqual(Array.from(assignDeskSlots(b).entries()));
   });
+
+  it('does not leak desk slots when duplicate agent ids appear in input', () => {
+    const uniqueTen = Array.from({ length: DESK_SLOTS.length }, (_, i) => makeAgent(`agent-${i}`));
+    const withEarlyDuplicate = [makeAgent('agent-0'), ...uniqueTen];
+    const slots = assignDeskSlots(withEarlyDuplicate);
+    expect(slots.size).toBe(DESK_SLOTS.length);
+    expect(new Set(slots.values()).size).toBe(DESK_SLOTS.length);
+  });
 });
+

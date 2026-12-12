@@ -331,14 +331,26 @@ func sanitizeAgentList(sourceID, owner string, agents []protocol.AgentSnapshot, 
 		}
 	}
 
+	seenIDs := make(map[string]struct{}, len(agents))
 	out := make([]protocol.AgentSnapshot, 0, len(agents))
 	for i, a := range agents {
 		state := protocol.NormalizeState(a.State)
 		tool := protocol.NormalizeToolKind(a.ToolKind)
-		id := protocol.SanitizeHandle(a.ID, fmt.Sprintf("%s-%d", sourceID, i), 32)
+		id := protocol.SanitizeHandle(a.ID, fmt.Sprintf("%s-%d", sourceID, i), 64)
 		if sourceID != "local" && sourceID != "demo" {
 			id = sourceID + ":" + id
 		}
+		if _, exists := seenIDs[id]; exists {
+			baseID := id
+			for suffix := 2; ; suffix++ {
+				candidateID := fmt.Sprintf("%s-%d", baseID, suffix)
+				if _, taken := seenIDs[candidateID]; !taken {
+					id = candidateID
+					break
+				}
+			}
+		}
+		seenIDs[id] = struct{}{}
 		agentOwner := owner
 		if a.Owner != "" && (sourceID == "local" || sourceID == "demo") {
 			agentOwner = protocol.SanitizeHandle(a.Owner, owner, 24)

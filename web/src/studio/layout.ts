@@ -52,8 +52,16 @@ export function assignDeskSlots(agents: AgentSnapshot[]): Map<string, number> {
   const result = new Map<string, number>();
   const used = new Set<number>();
 
-  // Sort deterministically so collisions always resolve identically.
-  const ordered = [...agents].slice(0, DESK_SLOTS.length).sort((a, b) => a.id.localeCompare(b.id));
+  // Deduplicate by id first, then cap to capacity and sort deterministically so collisions always resolve identically.
+  const unique: AgentSnapshot[] = [];
+  const seenIds = new Set<string>();
+  for (const agent of agents) {
+    if (seenIds.has(agent.id)) continue;
+    seenIds.add(agent.id);
+    unique.push(agent);
+    if (unique.length >= DESK_SLOTS.length) break;
+  }
+  const ordered = unique.sort((a, b) => a.id.localeCompare(b.id));
 
   for (const agent of ordered) {
     const start = hashAgentId(agent.id) % DESK_SLOTS.length;

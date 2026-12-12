@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useRoom } from './protocol/useRoom';
+import { normalizeRoom, useRoom } from './protocol/useRoom';
 import type { AgentSnapshot } from './protocol/types';
 import { STATE_COLORS } from './studio/palette';
 import { StudioRenderer } from './studio/renderer';
 
 function getRoomFromQuery(): string {
   const params = new URLSearchParams(window.location.search);
-  const raw = params.get('room')?.trim().toLowerCase() ?? '';
-  return raw || 'studio';
+  return normalizeRoom(params.get('room'));
 }
 
 function formatDuration(startedAt: number, serverTime: number): string {

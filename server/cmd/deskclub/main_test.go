@@ -83,3 +83,34 @@ func TestServeHTTPImmediateShutdownWithActiveWebSocketAndPublishSessionCloseRead
 		t.Fatal("publishSession did not exit on context cancel")
 	}
 }
+
+func TestBuildPublishWSURLHandlesHostPortAndRejectsEmptyHost(t *testing.T) {
+	valid := []struct {
+		target string
+		room   string
+		want   string
+	}{
+		{target: "127.0.0.1:7788", room: "studio", want: "ws://127.0.0.1:7788/api/v1/rooms/studio/publish"},
+		{target: "localhost:7788", room: "team", want: "ws://localhost:7788/api/v1/rooms/team/publish"},
+		{target: "[::1]:7788", room: "studio", want: "ws://[::1]:7788/api/v1/rooms/studio/publish"},
+		{target: "deskclub.selena.ink", room: "studio", want: "ws://deskclub.selena.ink/api/v1/rooms/studio/publish"},
+		{target: "https://deskclub.selena.ink/?room=demo#top", room: "studio", want: "wss://deskclub.selena.ink/api/v1/rooms/studio/publish"},
+	}
+	for _, tc := range valid {
+		got, err := buildPublishWSURL(tc.target, tc.room)
+		if err != nil {
+			t.Fatalf("buildPublishWSURL(%q, %q) unexpected error: %v", tc.target, tc.room, err)
+		}
+		if got != tc.want {
+			t.Fatalf("buildPublishWSURL(%q, %q) = %q, want %q", tc.target, tc.room, got, tc.want)
+		}
+	}
+
+	invalid := []string{"", "   ", "http://", "ws://", "ftp://example.com:7788"}
+	for _, bad := range invalid {
+		if got, err := buildPublishWSURL(bad, "studio"); err == nil {
+			t.Fatalf("expected buildPublishWSURL(%q) to fail, got %q", bad, got)
+		}
+	}
+}
+
