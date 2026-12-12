@@ -159,3 +159,41 @@ func TestHeartbeatDeduplicationSkipsRedundantBroadcasts(t *testing.T) {
 		t.Fatalf("expected revision 2 waiting broadcast, got %+v", second)
 	}
 }
+
+func TestDuplicateAndLongAgentIDsAreDisambiguatedWithoutFeedSpam(t *testing.T) {
+	h := New("serve")
+	_, ch, unsub := h.Subscribe("studio")
+	defer unsub()
+
+	payload := []protocol.AgentSnapshot{
+		{ID: "workspace-organization-service-a1", Provider: protocol.ProviderClaude, Name: "svc-a1", State: protocol.StateEditing, ToolKind: "Edit", RecentTokens: 100},
+		{ID: "workspace-organization-service-a2", Provider: protocol.ProviderCodex, Name: "svc-a2", State: protocol.StateRunning, ToolKind: "Bash", RecentTokens: 200},
+		{ID: "dup", Provider: protocol.ProviderClaude, Name: "first", State: protocol.StateReading, ToolKind: "Read", RecentTokens: 300},
+		{ID: "dup", Provider: protocol.ProviderCodex, Name: "second", State: protocol.StateWaiting, ToolKind: "Wait", RecentTokens: 400},
+	}
+
+	h.SetMemberAgents("studio", "pub-1", "kai", payload, false)
+	first := <-ch
+	if len(first.Agents) != 4 {
+		t.Fatalf("expected 4 agents, got %d", len(first.Agents))
+	}
+	seen := make(map[string]struct{}, 4)
+	for _, a := range first.Agents {
+		if _, exists := seen[a.ID]; exists {
+			t.Fatalf("duplicate sanitized agent ID %q in snapshot: %+v", a.ID, first.Agents)
+		}
+		seen[a.ID] = struct{}{}
+	}
+	if len(first.Feed) != 4 {
+		t.Fatalf("expected 4 initial feed entries, got %d", len(first.Feed))
+	}
+
+	// Updating token count without changing any ActivityState must NOT emit phantom feed transitions.
+	payload[0].RecentTokens = 150
+	h.SetMemberAgents("studio", "pub-1", "kai", payload, false)
+	second := <-ch
+	if len(second.Feed) != 4 || second.Feed[0].ID != first.Feed[0].ID {
+		t.Fatalf("expected no phantom feed transitions when states are unchanged, got %+v vs %+v", second.Feed, first.Feed)
+	}
+}
+

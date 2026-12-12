@@ -270,3 +270,70 @@ func TestPublisherReadTimeoutClosesSilentPublisher(t *testing.T) {
 		t.Fatalf("expected silent publisher to be evicted after read timeout, got %+v", afterTimeout)
 	}
 }
+
+func TestIPv6AllowedOriginAndDemoCSRFProtection(t *testing.T) {
+	h := hub.New("demo")
+	sim := demo.NewSimulator(func(agents []protocol.AgentSnapshot) {
+		h.SetMemberAgents("studio", "demo", "studio", agents, true)
+	})
+	h.EnableDemo("studio", true)
+	h.SetMemberAgents("studio", "demo", "studio", sim.Snapshot(), true)
+
+	srv := httptest.NewServer(NewHandler(Config{
+		Hub:            h,
+		Demo:           sim,
+		DemoRoom:       "studio",
+		AllowedOrigins: []string{"http://[::1]:5173"},
+	}))
+	defer srv.Close()
+
+	wsURL := strings.Replace(srv.URL, "http://", "ws://", 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// IPv6 bracketed AllowedOrigins must not be rejected by glob character-class matching.
+	viewerConn, _, err := websocket.Dial(ctx, wsURL+"/api/v1/rooms/studio/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"http://[::1]:5173"}},
+	})
+	if err != nil {
+		t.Fatalf("expected IPv6 allowed origin on /ws to succeed: %v", err)
+	}
+	viewerConn.CloseNow()
+
+	// Cross-origin simple POST (e.g. text/plain without preflight) to /demo must be rejected with 403.
+	beforeRev := h.Snapshot("studio").Revision
+	evilReq, err := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/rooms/studio/demo", bytes.NewBufferString(`{"action":"spawn"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evilReq.Header.Set("Origin", "https://evil.example")
+	evilReq.Header.Set("Content-Type", "text/plain")
+	evilResp, err := http.DefaultClient.Do(evilReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evilResp.Body.Close()
+	if evilResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-origin POST /demo, got %d", evilResp.StatusCode)
+	}
+	if gotRev := h.Snapshot("studio").Revision; gotRev != beforeRev {
+		t.Fatalf("expected room revision unchanged (%d) after blocked cross-origin POST, got %d", beforeRev, gotRev)
+	}
+
+	// Authorized origin POST /demo must still succeed.
+	okReq, err := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/rooms/studio/demo", bytes.NewBufferString(`{"action":"spawn"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	okReq.Header.Set("Origin", "http://[::1]:5173")
+	okReq.Header.Set("Content-Type", "application/json")
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on allowed-origin POST /demo, got %d", okResp.StatusCode)
+	}
+}
+

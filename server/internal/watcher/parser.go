@@ -31,6 +31,7 @@ type sessionCursor struct {
 	provider     protocol.Provider
 	filePath     string
 	offset       int64
+	skipPartial  bool
 	state        protocol.ActivityState
 	toolKind     string
 	projectBase  string
@@ -82,6 +83,13 @@ func (s *Scanner) Scan(now time.Time) []protocol.AgentSnapshot {
 			recentCodex = append(recentCodex, f)
 		}
 	}
+	sort.Slice(recentCodex, func(i, j int) bool {
+		mi, mj := codexInfo[recentCodex[i]].ModTime(), codexInfo[recentCodex[j]].ModTime()
+		if !mi.Equal(mj) {
+			return mi.After(mj)
+		}
+		return recentCodex[i] > recentCodex[j]
+	})
 
 	activity := s.checker.snapshot(now, recentCodex)
 	seen := make(map[string]struct{})
@@ -239,6 +247,7 @@ func (s *Scanner) updateCursor(key, _ string, provider protocol.Provider, filePa
 	size := info.Size()
 	if size < cur.offset {
 		cur.offset = 0
+		cur.skipPartial = false
 	}
 	if exists && size == cur.offset {
 		return
@@ -253,23 +262,26 @@ func (s *Scanner) updateCursor(key, _ string, provider protocol.Provider, filePa
 	}
 	defer f.Close()
 
-	skipFirstPartial := false
 	if !exists && size > initialTailBytes {
 		hdrReader := bufio.NewReaderSize(io.LimitReader(f, initialTailBytes), int(initialTailBytes))
-		if hdrLine, hdrErr := hdrReader.ReadSlice('\n'); hdrErr == nil {
+		for !(cur.hasStartedAt && cur.projectBase != "") {
+			hdrLine, hdrErr := hdrReader.ReadSlice('\n')
+			if hdrErr != nil {
+				break
+			}
 			if trimmed := bytes.TrimSpace(hdrLine); len(trimmed) > 0 {
 				cur.applyLine(provider, trimmed, now)
-				cur.state = protocol.StateThinking
-				cur.toolKind = ""
-				cur.lastEventAt = info.ModTime()
-				cur.recentTokens = 0
-				cur.eventTimes = nil
 			}
 		}
+		cur.state = protocol.StateThinking
+		cur.toolKind = ""
+		cur.lastEventAt = info.ModTime()
+		cur.recentTokens = 0
+		cur.eventTimes = nil
 		cur.offset = size - initialTailBytes
 		var prev [1]byte
 		if _, err := f.ReadAt(prev[:], cur.offset-1); err != nil || prev[0] != '\n' {
-			skipFirstPartial = true
+			cur.skipPartial = true
 		}
 	}
 
@@ -288,14 +300,12 @@ func (s *Scanner) updateCursor(key, _ string, provider protocol.Provider, filePa
 
 	// Only consume complete newline-terminated lines so half-written JSON lines wait for next poll.
 	reader := bufio.NewReaderSize(f, 64*1024)
-	firstLine := true
 	for {
 		frag, err := reader.ReadSlice('\n')
 		if err == nil {
 			cur.offset += int64(len(frag))
-			skip := skipFirstPartial && firstLine
-			firstLine = false
-			if skip {
+			if cur.skipPartial {
+				cur.skipPartial = false
 				continue
 			}
 			if line := bytes.TrimSpace(frag); len(line) > 0 {
@@ -309,7 +319,7 @@ func (s *Scanner) updateCursor(key, _ string, provider protocol.Provider, filePa
 		}
 
 		lineBytes := int64(len(frag))
-		skip := skipFirstPartial && firstLine
+		skip := cur.skipPartial
 		oversize := skip || len(frag) > maxLine
 		var lineBuf []byte
 		if !oversize {
@@ -334,7 +344,7 @@ func (s *Scanner) updateCursor(key, _ string, provider protocol.Provider, filePa
 		}
 
 		cur.offset += lineBytes
-		firstLine = false
+		cur.skipPartial = false
 		if !oversize {
 			if line := bytes.TrimSpace(lineBuf); len(line) > 0 {
 				cur.applyLine(provider, line, now)
@@ -433,23 +443,29 @@ func (c *sessionCursor) applyClaudeLine(line []byte, fallbackNow time.Time) {
 				c.recordState(protocol.StateThinking, "Think", ts)
 			}
 		case []any:
+			var sawToolResult, sawToolError, sawText bool
 			for _, item := range content {
 				block, _ := item.(map[string]any)
 				if block == nil {
 					continue
 				}
 				bType, _ := block["type"].(string)
-				if bType == "tool_result" {
+				switch bType {
+				case "tool_result":
+					sawToolResult = true
 					if isErr, _ := block["is_error"].(bool); isErr {
-						c.recordState(protocol.StateError, "Err", ts)
-						return
+						sawToolError = true
 					}
-					c.recordState(protocol.StateThinking, "Think", ts)
-					return
+				case "text":
+					if txt, _ := block["text"].(string); strings.TrimSpace(txt) != "" {
+						sawText = true
+					}
 				}
-				if bType == "text" {
-					c.recordState(protocol.StateThinking, "Think", ts)
-				}
+			}
+			if sawToolError {
+				c.recordState(protocol.StateError, "Err", ts)
+			} else if sawToolResult || sawText {
+				c.recordState(protocol.StateThinking, "Think", ts)
 			}
 		}
 	}

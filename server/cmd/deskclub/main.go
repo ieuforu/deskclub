@@ -296,15 +296,19 @@ func publishSession(ctx context.Context, wsURL, owner string, current *[]protoco
 }
 
 func buildPublishWSURL(rawTarget, room string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(rawTarget))
+	trimmed := strings.TrimSpace(rawTarget)
+	if trimmed == "" {
+		return "", errors.New("empty server url")
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "http://" + trimmed
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil {
 		return "", err
 	}
-	if u.Scheme == "" {
-		u, err = url.Parse("http://" + strings.TrimSpace(rawTarget))
-		if err != nil {
-			return "", err
-		}
+	if u.Host == "" {
+		return "", errors.New("missing host in server url")
 	}
 	switch u.Scheme {
 	case "http":
@@ -317,6 +321,7 @@ func buildPublishWSURL(rawTarget, room string) (string, error) {
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/rooms/" + room + "/publish"
 	u.RawQuery = ""
+	u.Fragment = ""
 	return u.String(), nil
 }
 

@@ -52,6 +52,8 @@ export class StudioRenderer {
 
   private paused = false;
   private reducedMotion = false;
+  private motionQuery: MediaQueryList | null = null;
+  private onMotionChange: ((ev: MediaQueryListEvent) => void) | null = null;
   private simTime = 0;
   private lastRafMs = 0;
   private rafId: number | null = null;
@@ -83,9 +85,12 @@ export class StudioRenderer {
     if (typeof window !== 'undefined' && window.matchMedia) {
       const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
       this.reducedMotion = mq.matches;
-      mq.addEventListener?.('change', (ev) => {
+      const listener = (ev: MediaQueryListEvent) => {
         this.reducedMotion = ev.matches;
-      });
+      };
+      mq.addEventListener?.('change', listener);
+      this.motionQuery = mq;
+      this.onMotionChange = listener;
     }
 
     this.resize();
@@ -112,6 +117,11 @@ export class StudioRenderer {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.motionQuery && this.onMotionChange) {
+      this.motionQuery.removeEventListener?.('change', this.onMotionChange);
+      this.motionQuery = null;
+      this.onMotionChange = null;
+    }
     this.particles.clear();
   }
 
@@ -131,7 +141,7 @@ export class StudioRenderer {
 
     for (const agent of agents) {
       const slotIndex = slots.get(agent.id);
-      if (slotIndex === undefined) continue;
+      if (slotIndex === undefined || nextIds.has(agent.id)) continue;
       nextIds.add(agent.id);
       if (agent.state !== 'idle') active += 1;
 
@@ -165,6 +175,11 @@ export class StudioRenderer {
       if (!nextIds.has(id)) {
         this.visuals.delete(id);
       }
+    }
+    if (this.hoveredId !== null && !nextIds.has(this.hoveredId)) {
+      this.hoveredId = null;
+      this.canvas.style.cursor = 'default';
+      this.callbacks.onHoverAgent?.(null);
     }
     this.activeCount = active;
   }

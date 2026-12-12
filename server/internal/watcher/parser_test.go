@@ -353,3 +353,155 @@ func TestLsofOpenFileNamesDetectsOpenFile(t *testing.T) {
 		t.Fatalf("expected closed file %s not to appear in %v", filepath.Base(closedPath), names)
 	}
 }
+
+func TestClaudeOver64KBHeaderScanPartialTailAndParallelToolErrors(t *testing.T) {
+	home := t.TempDir()
+	sessionID := "33333333-4444-5555-6666-777777777777"
+	projDir := filepath.Join(home, ".claude", "projects", "-Users-dev-real-repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sessDir := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessDir, "6060.json"), []byte(`{"sessionId":"`+sessionID+`","pid":6060}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	startTime := now.Add(-2 * time.Hour)
+	transcript := filepath.Join(projDir, sessionID+".jsonl")
+
+	var buf strings.Builder
+	// Real Claude transcripts frequently start with file-history-snapshot (no cwd or top-level timestamp).
+	buf.WriteString(`{"type":"file-history-snapshot","messageId":"m0","isSnapshotUpdate":false}` + "\n")
+	buf.WriteString(`{"type":"user","cwd":"/Users/dev/work/real-repo","timestamp":"` + startTime.Format(time.RFC3339) + `","message":{"role":"user","content":"init"}}` + "\n")
+	padLine := `{"type":"assistant","timestamp":"` + startTime.Add(time.Minute).Format(time.RFC3339) + `","message":{"role":"assistant","content":[{"type":"thinking","thinking":"` + strings.Repeat("p", 1024) + `"}]}}` + "\n"
+	for buf.Len() < 40*1024 {
+		buf.WriteString(padLine)
+	}
+
+	// Append an unfinished >64 KB line (no trailing '\n' yet) constructed so that (size - 64 KiB)
+	// lands directly on an embedded JSON suffix that would look like an end_turn waiting event if not skipped.
+	embeddedSuffix := `{"type":"assistant","timestamp":"` + now.Format(time.RFC3339) + `","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"` + strings.Repeat("z", int(initialTailBytes)-200) + `"}]}}`
+	partialLinePrefix := "UNFINISHED_LINE_PREFIX_" + strings.Repeat("x", 4096)
+	buf.WriteString(partialLinePrefix + embeddedSuffix)
+
+	if err := os.WriteFile(transcript, []byte(buf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	scanner := NewScanner(AgentPaths{Home: home}, "alice", false)
+	scanner.checker.isPIDAlive = func(pid int) bool { return pid == 6060 }
+	scanner.checker.openFileNames = func([]string) map[string]struct{} { return map[string]struct{}{} }
+
+	// Poll 1: >64 KB file discovered mid-write (no '\n' in last 64 KiB).
+	snaps := scanner.Scan(now)
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 snapshot, got %d", len(snaps))
+	}
+	if snaps[0].Name != "real-repo" {
+		t.Fatalf("expected projectBase 'real-repo' from line 2 header scan, got %q", snaps[0].Name)
+	}
+	if snaps[0].StartedAt != startTime.UnixMilli() {
+		t.Fatalf("expected startedAt %d from line 2 header scan, got %d", startTime.UnixMilli(), snaps[0].StartedAt)
+	}
+
+	// Poll 2: writer finishes the partial line with '\n'. That partial first line MUST still be skipped.
+	f, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	snaps = scanner.Scan(now.Add(time.Second))
+	if snaps[0].State == protocol.StateWaiting {
+		t.Fatalf("expected mid-line partial suffix to be skipped across polls, but got StateWaiting: %+v", snaps[0])
+	}
+
+	// Poll 3: parallel tool_result array where tool 1 succeeded and tool 2 failed with is_error=true.
+	f, err = os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parallelResults := `{"type":"user","timestamp":"` + now.Format(time.RFC3339) + `","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"ok"},{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"failed"}]}}` + "\n"
+	if _, err := f.WriteString(parallelResults); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	snaps = scanner.Scan(now.Add(2 * time.Second))
+	if snaps[0].State != protocol.StateError || snaps[0].ToolKind != "Err" {
+		t.Fatalf("expected StateError when second parallel tool_result has is_error=true, got %+v", snaps[0])
+	}
+}
+
+func TestCodexNewestRolloutsPrioritizedWhenOver128Files(t *testing.T) {
+	home := t.TempDir()
+	codexDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "12")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	oldMod := now.Add(-3 * time.Hour)
+	for i := 0; i < 132; i++ {
+		uid := "00000000-1111-2222-3333-" + strings.Repeat("0", 12-len(itoaTest(i))) + itoaTest(i)
+		p := filepath.Join(codexDir, "rollout-2026-12-12T08-00-00-"+uid+".jsonl")
+		if err := os.WriteFile(p, []byte(`{"timestamp":"`+oldMod.Format(time.RFC3339)+`","type":"session_meta","payload":{"id":"`+uid+`","cwd":"/Users/dev/old"}}`+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, oldMod, oldMod); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	liveID := "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb"
+	liveMod := now.Add(-150 * time.Second) // Outside 120s write window, but still open in lsof!
+	liveRollout := filepath.Join(codexDir, "rollout-2026-12-12T22-00-00-"+liveID+".jsonl")
+	if err := os.WriteFile(liveRollout, []byte(`{"timestamp":"`+now.Format(time.RFC3339)+`","type":"session_meta","payload":{"id":"`+liveID+`","cwd":"/Users/dev/live-codex"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(liveRollout, liveMod, liveMod); err != nil {
+		t.Fatal(err)
+	}
+
+	scanner := NewScanner(AgentPaths{Home: home}, "kai", false)
+	scanner.checker.isPIDAlive = func(int) bool { return false }
+	scanner.checker.openFileNames = func(paths []string) map[string]struct{} {
+		if len(paths) > 128 {
+			paths = paths[:128]
+		}
+		out := make(map[string]struct{})
+		for _, p := range paths {
+			if p == liveRollout {
+				out[filepath.Base(p)] = struct{}{}
+			}
+		}
+		return out
+	}
+
+	snaps := scanner.Scan(now)
+	if len(snaps) != 1 || snaps[0].Name != "live-codex" {
+		t.Fatalf("expected newest open codex session to be prioritized within 128-path lsof cap, got %+v", snaps)
+	}
+}
+
+func itoaTest(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var digits [20]byte
+	i := len(digits)
+	for v > 0 {
+		i--
+		digits[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(digits[i:])
+}
+
