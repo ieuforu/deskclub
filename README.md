@@ -1,5 +1,7 @@
 # deskclub
 
+[![CI](https://github.com/ieuforu/deskclub/actions/workflows/ci.yml/badge.svg)](https://github.com/ieuforu/deskclub/actions/workflows/ci.yml)
+
 A cozy lo-fi pixel studio where your **Claude Code** and **Codex** agents—and your teammates' agents—work side by side in real time.
 
 Single Go binary with an embedded React shell and an independent `requestAnimationFrame` Canvas 2D pixel renderer.
